@@ -1,0 +1,7 @@
+.build/
+*.xcodeproj/
+DerivedData/
+GridSplit/Assets.xcassets/AppIcon.appiconset/*.png
+Models/
+*.ipa
+.DS_Store
