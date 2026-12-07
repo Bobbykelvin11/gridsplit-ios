@@ -1,0 +1,99 @@
+import SwiftUI
+import UIKit
+
+enum FrameMode: String, CaseIterable, Identifiable, Codable {
+    case smartCrop, fitBlur, fitColor
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .smartCrop: return "Smart Crop"
+        case .fitBlur: return "Fit + Blur"
+        case .fitColor: return "Fit + Color"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .smartCrop: return "Fills the whole 9:16 frame and keeps the person or subject in view."
+        case .fitBlur: return "Shows the whole picture with a soft blurred copy of it behind."
+        case .fitColor: return "Shows the whole picture on a solid color."
+        }
+    }
+}
+
+enum BackdropChoice: String, CaseIterable, Identifiable, Codable {
+    case auto, black, white, custom
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .black: return "Black"
+        case .white: return "White"
+        case .custom: return "Custom"
+        }
+    }
+}
+
+enum ExportFormat: String, CaseIterable, Identifiable, Codable {
+    case jpeg, heic
+    var id: String { rawValue }
+    var title: String { self == .jpeg ? "JPEG" : "HEIC" }
+    var fileExtension: String { self == .jpeg ? "jpg" : "heic" }
+    var typeIdentifier: String { self == .jpeg ? "public.jpeg" : "public.heic" }
+}
+
+struct StyleSettings: Codable, Equatable {
+    var mode: FrameMode = .smartCrop
+    var outputWidth: Int = 1080
+    var backdrop: BackdropChoice = .auto
+    var customR: Double = 0.1
+    var customG: Double = 0.1
+    var customB: Double = 0.1
+    var enhance: Bool = true
+    var enhanceStrength: Double = 0.85
+    var cleanArtifacts: Bool = true
+    var natural: Bool = true
+    var naturalStrength: Double = 0.5
+    var format: ExportFormat = .jpeg
+    var quality: Double = 0.92
+    var defaultTrim: Double = 3
+
+    var customColor: Color {
+        get { Color(red: customR, green: customG, blue: customB) }
+        set {
+            let ui = UIColor(newValue)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+            customR = Double(r); customG = Double(g); customB = Double(b)
+        }
+    }
+
+    private static let key = "gridsplit.style.v1"
+
+    static func load() -> StyleSettings {
+        if let d = UserDefaults.standard.data(forKey: key), let s = try? JSONDecoder().decode(StyleSettings.self, from: d) { return s }
+        return StyleSettings()
+    }
+
+    func save() {
+        if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: StyleSettings.key) }
+    }
+}
+
+/// Per-tile crop adjustments (Smart Crop only).
+struct TileOverride: Equatable {
+    var focusX: Double?
+    var focusY: Double?
+    var zoom: Double = 1
+}
+
+/// Face / subject boxes found by Vision, 0...1 inside the tile, top-left origin.
+struct SubjectInfo {
+    var subject: Rect?
+    var face: Rect?
+}
+
+struct AlertMessage: Identifiable {
+    let id = UUID()
+    let title: String
+    let text: String
+}
