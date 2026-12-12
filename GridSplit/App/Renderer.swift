@@ -11,13 +11,20 @@ enum Renderer {
         var usedAI: Bool
     }
 
+    /// The AI Expand answer for a tile: the generated 9:16 picture and where the Space put the tile in it.
+    /// nil image = AI Expand did not run (or failed): the soft edge fill is used instead, and the caller says so.
+    struct Expansion {
+        var image: CGImage?
+        var placedFraction: Rect
+    }
+
     // MARK: Entry point
 
     /// - Parameters:
     ///   - focus: crop centre in 0...1 tile coordinates; nil means "decide with Smart Crop".
     ///   - subject: Vision result for the tile (used when `focus` is nil).
     static func render(tile: CGImage, style: StyleSettings, override: TileOverride, subject: SubjectInfo?,
-                       outWidth: Int, grainSeed: Int, cancelled: () -> Bool = { false }) -> Result? {
+                       outWidth: Int, grainSeed: Int, expansion: Expansion? = nil, cancelled: () -> Bool = { false }) -> Result? {
         let size = CropMath.outputSize(width: outWidth)
         let outW = size.width, outH = size.height
         guard let ctx = ImageTools.makeContext(width: outW, height: outH) else { return nil }
@@ -26,9 +33,7 @@ enum Renderer {
         ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
 
         let tw = Double(tile.width), th = Double(tile.height)
-        var mode = style.mode
-        if mode == .auto { mode = autoMode(width: tile.width, height: tile.height) }
-        if mode != .smartCrop, CropMath.nearlyFillsFrame(srcWidth: tile.width, srcHeight: tile.height) { mode = .smartCrop }
+        let mode = FrameMode.resolve(style.mode, width: tile.width, height: tile.height)
         var usedAI = false
 
         switch mode {
@@ -48,6 +53,28 @@ enum Renderer {
             let dest = Rect(x: (Double(region.x) - crop.x) * s, y: (Double(region.y) - crop.y) * s,
                             width: Double(region.width) * s, height: Double(region.height) * s)
             draw(layers: layers.layers, in: dest, canvasHeight: outH, ctx: ctx)
+
+        case .aiExpand:
+            // Original-pixel lock: the generated picture only supplies the empty sides. The exact original tile (enlarged with
+            // Real-ESRGAN / Lanczos, nothing regenerated) is drawn back on top, blended only in a 6-10 px band at the generated edges.
+            let fr = CropMath.fitRect(srcWidth: tile.width, srcHeight: tile.height, outWidth: outW, outHeight: outH)
+            let target = Rect(x: Double(fr.x), y: Double(fr.y), width: Double(fr.width), height: Double(fr.height))
+            drawEdgeFill(tile: tile, fit: fr, outW: outW, outH: outH, ctx: ctx)
+            if let e = expansion, let raw = e.image {
+                let bg = colorMatched(raw, placedFraction: e.placedFraction, tile: tile) ?? raw
+                let r = ExpandMath.alignedDrawRect(aiWidth: bg.width, aiHeight: bg.height, placedFraction: e.placedFraction, target: target)
+                ctx.saveGState()
+                ctx.interpolationQuality = .high
+                ctx.draw(bg, in: CGRect(x: r.x, y: Double(outH) - r.y - r.height, width: r.width, height: r.height))
+                ctx.restoreGState()
+            }
+            let s = Double(fr.width) / tw
+            let layers = prepare(tile, scale: s, style: style, cancelled: cancelled)
+            usedAI = layers.usedAI
+            let dir = ExpandMath.direction(width: tile.width, height: tile.height)
+            let edges: FeatherEdges = dir == .horizontal ? [.left, .right] : (dir == .vertical ? [.top, .bottom] : [])
+            let feather = ExpandMath.featherWidth(placedWidth: fr.width, placedHeight: fr.height, direction: dir)
+            drawFeathered(layers: layers.layers, in: fr, canvasHeight: outH, feather: feather, edges: edges, ctx: ctx)
 
         case .fitBlur, .fitColor, .auto:
             let fr = CropMath.fitRect(srcWidth: tile.width, srcHeight: tile.height, outWidth: outW, outHeight: outH)
@@ -70,11 +97,104 @@ enum Renderer {
         return Result(image: image, usedAI: usedAI)
     }
 
-    /// Auto framing: a tile within about 15% of 9:16 is cropped to fill the frame (that removes very little); anything else is shown
-    /// complete on a blurred backdrop, so no head or body is ever cut off.
-    static func autoMode(width: Int, height: Int) -> FrameMode {
-        let rel = (Double(width) / Double(height)) / (9.0 / 16.0)
-        return (rel >= 0.87 && rel <= 1.15) ? .smartCrop : .fitBlur
+    /// The mode a tile of this size really gets (AI Expand on a nearly-9:16 tile is a plain crop, with no AI call).
+    static func resolvedMode(_ style: StyleSettings, width: Int, height: Int) -> FrameMode {
+        FrameMode.resolve(style.mode, width: width, height: height)
+    }
+
+    // MARK: AI Expand compositing
+
+    /// Draws the original with a soft edge only along the given sides (the sides that meet generated background).
+    static func drawFeathered(layers: [Layer], in fr: IntRect, canvasHeight: Int, feather: Int, edges: FeatherEdges, ctx: CGContext) {
+        let dest = Rect(x: Double(fr.x), y: Double(fr.y), width: Double(fr.width), height: Double(fr.height))
+        guard feather > 0, !edges.isEmpty, let mask = featherMaskImage(width: fr.width, height: fr.height, feather: feather, edges: edges) else {
+            draw(layers: layers, in: dest, canvasHeight: canvasHeight, ctx: ctx)
+            return
+        }
+        let rect = CGRect(x: dest.x, y: Double(canvasHeight) - dest.y - dest.height, width: dest.width, height: dest.height)
+        ctx.saveGState()
+        ctx.clip(to: rect, mask: mask)
+        draw(layers: layers, in: dest, canvasHeight: canvasHeight, ctx: ctx)
+        ctx.restoreGState()
+    }
+
+    static func featherMaskImage(width: Int, height: Int, feather: Int, edges: FeatherEdges) -> CGImage? {
+        let bytes = ExpandMath.featherMask(width: width, height: height, feather: feather, edges: edges)
+        guard bytes.count == width * height, let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    /// Diffusion models can shift the overall brightness or tint a little. This measures the tile's own edge band and the same band in
+    /// the AI answer and nudges the AI picture's colors (at most 8%) so the new sides meet the original without a visible step.
+    /// Only the generated background is adjusted; the original tile is never touched.
+    static func colorMatched(_ bg: CGImage, placedFraction f: Rect, tile: CGImage) -> CGImage? {
+        let dir = ExpandMath.direction(width: tile.width, height: tile.height)
+        guard dir != .none else { return nil }
+        let band = 0.04
+        let tw = Double(tile.width), th = Double(tile.height)
+        let bw = Double(bg.width), bh = Double(bg.height)
+        let px = f.x * bw, py = f.y * bh, pw = f.width * bw, ph = f.height * bh
+        // Rectangles in Core Image coordinates (origin bottom-left).
+        func tileRects() -> [CGRect] {
+            dir == .horizontal
+                ? [CGRect(x: 0, y: 0, width: tw * band, height: th), CGRect(x: tw * (1 - band), y: 0, width: tw * band, height: th)]
+                : [CGRect(x: 0, y: th * (1 - band), width: tw, height: th * band), CGRect(x: 0, y: 0, width: tw, height: th * band)]
+        }
+        func aiRects() -> [CGRect] {
+            let y0 = bh - py - ph
+            return dir == .horizontal
+                ? [CGRect(x: px, y: y0, width: pw * band, height: ph), CGRect(x: px + pw * (1 - band), y: y0, width: pw * band, height: ph)]
+                : [CGRect(x: px, y: y0 + ph * (1 - band), width: pw, height: ph * band), CGRect(x: px, y: y0, width: pw, height: ph * band)]
+        }
+        let tci = CIImage(cgImage: tile), aci = CIImage(cgImage: bg)
+        var dt = [0.0, 0.0, 0.0], da = [0.0, 0.0, 0.0]
+        for r in tileRects() { guard let m = average(tci, r) else { return nil }; for i in 0..<3 { dt[i] += m[i] / 2 } }
+        for r in aiRects() { guard let m = average(aci, r) else { return nil }; for i in 0..<3 { da[i] += m[i] / 2 } }
+        let bias = (0..<3).map { min(0.08, max(-0.08, dt[$0] - da[$0])) }
+        guard bias.contains(where: { abs($0) > 0.004 }) else { return nil }
+        let out = aci.applyingFilter("CIColorMatrix", parameters: [
+            "inputBiasVector": CIVector(x: CGFloat(bias[0]), y: CGFloat(bias[1]), z: CGFloat(bias[2]), w: 0),
+        ])
+        let extent = CGRect(x: 0, y: 0, width: bg.width, height: bg.height)
+        return ciContext.createCGImage(out.cropped(to: extent), from: extent, format: .RGBA8, colorSpace: ImageTools.sRGB)
+    }
+
+    /// Mean RGB (0...1) of a region.
+    static func average(_ image: CIImage, _ rect: CGRect) -> [Double]? {
+        let r = rect.intersection(image.extent)
+        guard !r.isEmpty, let f = CIFilter(name: "CIAreaAverage") else { return nil }
+        f.setValue(image, forKey: kCIInputImageKey)
+        f.setValue(CIVector(cgRect: r), forKey: kCIInputExtentKey)
+        guard let out = f.outputImage else { return nil }
+        var px = [UInt8](repeating: 0, count: 4)
+        ciContext.render(out, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: ImageTools.sRGB)
+        return [Double(px[0]) / 255, Double(px[1]) / 255, Double(px[2]) / 255]
+    }
+
+    /// Offline fill: the tile's own edge pixels are stretched outwards and softened, so the sides continue the picture's colors with no
+    /// hard bar. Used under the AI picture (it hides any 1 px rounding gap) and on its own when AI Expand could not run.
+    static func drawEdgeFill(tile: CGImage, fit fr: IntRect, outW: Int, outH: Int, ctx: CGContext) {
+        let q = 4.0
+        let sw = max(16, Int(Double(outW) / q)), sh = max(16, Int(Double(outH) / q))
+        let sx = Double(fr.width) / q / Double(tile.width), sy = Double(fr.height) / q / Double(tile.height)
+        let ox = Double(fr.x) / q, oy = (Double(outH) - Double(fr.y) - Double(fr.height)) / q
+        var ci = CIImage(cgImage: tile)
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(sx), y: CGFloat(sy)))
+            .transformed(by: CGAffineTransform(translationX: CGFloat(ox), y: CGFloat(oy)))
+            .clampedToExtent()
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(ci, forKey: kCIInputImageKey)
+            blur.setValue(Double(sw) / 16.0, forKey: kCIInputRadiusKey)
+            if let o = blur.outputImage { ci = o }
+        }
+        let extent = CGRect(x: 0, y: 0, width: sw, height: sh)
+        guard let soft = ciContext.createCGImage(ci.cropped(to: extent), from: extent, format: .RGBA8, colorSpace: ImageTools.sRGB) else { return }
+        ctx.saveGState()
+        ctx.interpolationQuality = .high
+        ctx.draw(soft, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        ctx.restoreGState()
     }
 
     // MARK: Resampling

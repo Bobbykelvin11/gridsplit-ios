@@ -18,6 +18,8 @@ final class Collage: ObservableObject, Identifiable {
     @Published var overrides: [Int: TileOverride] = [:]
     @Published var outputs: [Int: TileOutput] = [:]
     @Published var failures: [Int: TileFailure] = [:]
+    /// AI Expand "Regenerate" counter per tile (a new number = a new variation).
+    @Published var variations: [Int: Int] = [:]
 
     init(name: String, image: CGImage, preview: UIImage, trim: Double) {
         self.name = name
@@ -49,6 +51,7 @@ final class Collage: ObservableObject, Identifiable {
         overrides = [:]
         outputs = [:]
         failures = [:]
+        variations = [:]
     }
 
     func setGrid(rows: Int, columns: Int) {
@@ -72,6 +75,7 @@ struct TileOutput {
     var usedAI: Bool
     var width: Int
     var height: Int
+    var fill: FillKind = .none
 }
 
 struct TileFailure {
