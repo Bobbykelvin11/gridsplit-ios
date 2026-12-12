@@ -9,11 +9,17 @@ enum ImageTools {
     static func decode(_ data: Data, maxPixel: Int = 8000) -> CGImage? {
         let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let src = CGImageSourceCreateWithData(data as CFData, opts as CFDictionary) else { return nil }
+        var longSide = maxPixel
+        if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue, let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue {
+            // Never ask ImageIO for more pixels than the picture has (it would enlarge it).
+            longSide = min(maxPixel, max(pw, ph))
+        }
         let thumbOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceThumbnailMaxPixelSize: longSide,
         ]
         return CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
     }
@@ -79,16 +85,20 @@ enum ImageTools {
 
     /// Cuts one tile out of a collage at full resolution and shaves off any gutter-coloured line that is still on its edge.
     static func cutTile(from collage: Collage, tile: TileInfo) -> CGImage? {
+        cutTile(image: collage.image, gutter: collage.gutterColor, tile: tile)
+    }
+
+    static func cutTile(image: CGImage, gutter: RGB?, tile: TileInfo) -> CGImage? {
         var r = integerRect(tile.rect)
-        r.width = min(r.width, collage.image.width - r.x)
-        r.height = min(r.height, collage.image.height - r.y)
+        r.width = min(r.width, image.width - r.x)
+        r.height = min(r.height, image.height - r.y)
         guard r.width > 8, r.height > 8 else { return nil }
-        if let ref = collage.gutterColor, tile.sides.left || tile.sides.right || tile.sides.top || tile.sides.bottom,
-           let region = crop(collage.image, to: r), let rgb = rgbImage(from: region, maxSide: 100_000) {
+        if let ref = gutter, tile.sides.left || tile.sides.right || tile.sides.top || tile.sides.bottom,
+           let region = crop(image, to: r), let rgb = rgbImage(from: region, maxSide: 100_000) {
             let cleaned = EdgeCleaner.clean(rgb, rect: IntRect(x: 0, y: 0, width: rgb.width, height: rgb.height), ref: ref, sides: tile.sides)
             r = IntRect(x: r.x + cleaned.x, y: r.y + cleaned.y, width: cleaned.width, height: cleaned.height)
         }
-        return crop(collage.image, to: r)
+        return crop(image, to: r)
     }
 
     /// Average colour of the picture's outer edge (for an automatic solid backdrop).
@@ -120,11 +130,27 @@ enum ImageTools {
             CGImageDestinationAddImage(dest, cg, props as CFDictionary)
             return CGImageDestinationFinalize(dest) ? (data as Data) : nil
         }
+        if format == .png {
+            let data = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cg, nil)
+                if CGImageDestinationFinalize(dest) { return (data as Data, .png) }
+            }
+        }
         if format == .heic {
             let supported = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
             if supported.contains("public.heic"), let d = run("public.heic") { return (d, .heic) }
         }
         if let d = run("public.jpeg") { return (d, .jpeg) }
         return nil
+    }
+
+    /// Small copy for the gallery.
+    static func thumbnail(_ cg: CGImage, width: Int) -> UIImage {
+        let h = max(1, Int((Double(width) * Double(cg.height) / Double(cg.width)).rounded()))
+        guard cg.width > width, let ctx = makeContext(width: width, height: h) else { return UIImage(cgImage: cg) }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: h))
+        return ctx.makeImage().map { UIImage(cgImage: $0) } ?? UIImage(cgImage: cg)
     }
 }

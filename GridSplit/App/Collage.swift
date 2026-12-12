@@ -16,6 +16,8 @@ final class Collage: ObservableObject, Identifiable {
     @Published var trim: Double
     @Published var excluded: Set<Int> = []
     @Published var overrides: [Int: TileOverride] = [:]
+    @Published var outputs: [Int: TileOutput] = [:]
+    @Published var failures: [Int: TileFailure] = [:]
 
     init(name: String, image: CGImage, preview: UIImage, trim: Double) {
         self.name = name
@@ -38,13 +40,15 @@ final class Collage: ObservableObject, Identifiable {
         switch method {
         case .gutters: return "Found the gutters between the pictures."
         case .edges: return "No gutters, so the split lines follow the picture edges."
-        case .none: return "No clear grid found. Set the rows and columns below."
+        case .none: return "No grid lines found. Tap a grid size at the top (for example 3 × 6) to split it."
         }
     }
 
     func resetEdits() {
         excluded = []
         overrides = [:]
+        outputs = [:]
+        failures = [:]
     }
 
     func setGrid(rows: Int, columns: Int) {
@@ -57,4 +61,20 @@ final class Collage: ObservableObject, Identifiable {
     func toggle(_ index: Int) {
         if excluded.contains(index) { excluded.remove(index) } else { excluded.insert(index) }
     }
+}
+
+/// A finished picture, kept ready to save. `key` says which grid, crop and style it was made with.
+struct TileOutput {
+    var key: String
+    var thumb: UIImage
+    var data: Data
+    var format: ExportFormat
+    var usedAI: Bool
+    var width: Int
+    var height: Int
+}
+
+struct TileFailure {
+    var key: String
+    var text: String
 }

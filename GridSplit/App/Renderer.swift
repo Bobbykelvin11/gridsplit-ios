@@ -27,6 +27,7 @@ enum Renderer {
 
         let tw = Double(tile.width), th = Double(tile.height)
         var mode = style.mode
+        if mode == .auto { mode = autoMode(width: tile.width, height: tile.height) }
         if mode != .smartCrop, CropMath.nearlyFillsFrame(srcWidth: tile.width, srcHeight: tile.height) { mode = .smartCrop }
         var usedAI = false
 
@@ -69,6 +70,13 @@ enum Renderer {
         return Result(image: image, usedAI: usedAI)
     }
 
+    /// Auto framing: a tile within about 15% of 9:16 is cropped to fill the frame (that removes very little); anything else is shown
+    /// complete on a blurred backdrop, so no head or body is ever cut off.
+    static func autoMode(width: Int, height: Int) -> FrameMode {
+        let rel = (Double(width) / Double(height)) / (9.0 / 16.0)
+        return (rel >= 0.87 && rel <= 1.15) ? .smartCrop : .fitBlur
+    }
+
     // MARK: Resampling
 
     struct Layer { var image: CGImage; var alpha: Double }
@@ -76,7 +84,7 @@ enum Renderer {
 
     /// The pixels to draw for a source that will be shown `scale` times its size.
     static func prepare(_ src: CGImage, scale: Double, style: StyleSettings, cancelled: () -> Bool) -> Prepared {
-        let upscaling = scale >= 1.5
+        let upscaling = scale > 1.04
         if !upscaling {
             // Big reductions are done with Lanczos first, so the final resize never aliases.
             if scale < 0.5, let r = lanczos(src, scale: scale * 2) { return Prepared(layers: [Layer(image: r, alpha: 1)], usedAI: false) }
@@ -89,14 +97,15 @@ enum Renderer {
         var input = src
         if style.cleanArtifacts, let d = denoise(src) { input = d }
         if let ai = Upscaler.shared.upscale(input, cancelled: cancelled) {
-            // Blend the AI result over a clean Lanczos copy so the strength slider can dial the look back.
-            let base = lanczos(input, scale: scale) ?? input
+            // Default strength is 100%: the model's result is used as is (it keeps the colors, and adds nothing). Below 100% it is
+            // mixed with a plain Lanczos enlargement.
             let strength = min(max(style.enhanceStrength, 0), 1)
+            if strength >= 0.995 { return Prepared(layers: [Layer(image: ai, alpha: 1)], usedAI: true) }
+            let base = lanczos(input, scale: scale) ?? input
             return Prepared(layers: [Layer(image: base, alpha: 1), Layer(image: ai, alpha: strength)], usedAI: true)
         }
-        // Fallback: Lanczos plus a gentle luminance sharpen (no AI model available).
-        var up = lanczos(input, scale: scale) ?? input
-        if let sharp = sharpen(up, sharpness: 0.35, radius: 1.2) { up = sharp }
+        // Fallback (no AI model): a plain Lanczos enlargement. No sharpening, so there are no halos.
+        let up = lanczos(input, scale: scale) ?? input
         return Prepared(layers: [Layer(image: up, alpha: 1)], usedAI: false)
     }
 

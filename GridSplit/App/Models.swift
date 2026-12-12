@@ -2,17 +2,27 @@ import SwiftUI
 import UIKit
 
 enum FrameMode: String, CaseIterable, Identifiable, Codable {
-    case smartCrop, fitBlur, fitColor
+    case auto, smartCrop, fitBlur, fitColor
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .auto: return "Auto"
         case .smartCrop: return "Smart Crop"
         case .fitBlur: return "Fit + Blur"
         case .fitColor: return "Fit + Color"
         }
     }
+    var shortTitle: String {
+        switch self {
+        case .auto: return "Auto"
+        case .smartCrop: return "Crop"
+        case .fitBlur: return "Blur"
+        case .fitColor: return "Color"
+        }
+    }
     var detail: String {
         switch self {
+        case .auto: return "Keeps the whole picture. Tiles close to 9:16 fill the frame; tall or wide tiles are shown complete on a soft blurred backdrop, so nobody is cut off."
         case .smartCrop: return "Fills the whole 9:16 frame and keeps the person or subject in view."
         case .fitBlur: return "Shows the whole picture with a soft blurred copy of it behind."
         case .fitColor: return "Shows the whole picture on a solid color."
@@ -34,27 +44,39 @@ enum BackdropChoice: String, CaseIterable, Identifiable, Codable {
 }
 
 enum ExportFormat: String, CaseIterable, Identifiable, Codable {
-    case jpeg, heic
+    case jpeg, heic, png
     var id: String { rawValue }
-    var title: String { self == .jpeg ? "JPEG" : "HEIC" }
-    var fileExtension: String { self == .jpeg ? "jpg" : "heic" }
-    var typeIdentifier: String { self == .jpeg ? "public.jpeg" : "public.heic" }
+    var title: String { self == .jpeg ? "JPEG" : (self == .heic ? "HEIC" : "PNG") }
+    var fileExtension: String { self == .jpeg ? "jpg" : (self == .heic ? "heic" : "png") }
+    var typeIdentifier: String { self == .jpeg ? "public.jpeg" : (self == .heic ? "public.heic" : "public.png") }
+}
+
+enum QualityMode: String, CaseIterable, Identifiable, Codable {
+    case cleanHD, original
+    var id: String { rawValue }
+    var title: String { self == .cleanHD ? "Clean HD" : "Original Pixels" }
+    var detail: String {
+        self == .cleanHD
+            ? "Every picture is 1080 × 1920 (9:16). Small tiles are enlarged with the on-device Real-ESRGAN model, which keeps colors exactly as they are and adds no grain. Tiles that are already wide enough are only resized."
+            : "Each tile is cut out exactly as it is. No resizing, no enhancing, no filters, saved as lossless PNG at its own size."
+    }
 }
 
 struct StyleSettings: Codable, Equatable {
-    var mode: FrameMode = .smartCrop
+    var mode: FrameMode = .auto
+    var qualityMode: QualityMode = .cleanHD
     var outputWidth: Int = 1080
     var backdrop: BackdropChoice = .auto
     var customR: Double = 0.1
     var customG: Double = 0.1
     var customB: Double = 0.1
     var enhance: Bool = true
-    var enhanceStrength: Double = 0.85
-    var cleanArtifacts: Bool = true
-    var natural: Bool = true
+    var enhanceStrength: Double = 1.0
+    var cleanArtifacts: Bool = false
+    var natural: Bool = false
     var naturalStrength: Double = 0.5
     var format: ExportFormat = .jpeg
-    var quality: Double = 0.92
+    var quality: Double = 0.98
     var defaultTrim: Double = 3
 
     var customColor: Color {
@@ -67,7 +89,7 @@ struct StyleSettings: Codable, Equatable {
         }
     }
 
-    private static let key = "gridsplit.style.v1"
+    private static let key = "gridsplit.style.v2"
 
     static func load() -> StyleSettings {
         if let d = UserDefaults.standard.data(forKey: key), let s = try? JSONDecoder().decode(StyleSettings.self, from: d) { return s }
