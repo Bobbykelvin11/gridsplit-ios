@@ -119,7 +119,9 @@ final class CropMathTests: XCTestCase {
     func testUpscaleDecision() {
         XCTAssertTrue(CropMath.wantsUpscale(cropWidth: 128, outWidth: 1080))
         XCTAssertTrue(CropMath.wantsUpscale(cropWidth: 720, outWidth: 1080))
-        XCTAssertFalse(CropMath.wantsUpscale(cropWidth: 721, outWidth: 1080))
+        XCTAssertTrue(CropMath.wantsUpscale(cropWidth: 721, outWidth: 1080))
+        XCTAssertTrue(CropMath.wantsUpscale(cropWidth: 1000, outWidth: 1080))
+        XCTAssertFalse(CropMath.wantsUpscale(cropWidth: 1075, outWidth: 1080))
         XCTAssertFalse(CropMath.wantsUpscale(cropWidth: 3000, outWidth: 1080))
         XCTAssertFalse(CropMath.wantsUpscale(cropWidth: 0, outWidth: 1080))
     }
