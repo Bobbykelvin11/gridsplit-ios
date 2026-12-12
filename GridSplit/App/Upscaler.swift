@@ -5,34 +5,94 @@ import Foundation
 
 /// On-device 4x super-resolution with Real-ESRGAN realesr-general-x4v3 (BSD-3-Clause), converted to Core ML at build time.
 /// The picture is cut into overlapping 160 px tiles; only the clean centre of each result is kept, so there are no seams.
-/// If the model is not in the app bundle (conversion failed in the build), `isAvailable` is false and the app uses Lanczos instead.
+/// The model's input and output names are read from the model itself (not hard-coded), the first prediction is checked, and if the
+/// Neural Engine / GPU path fails the model is reloaded on the CPU. `status` always says what really happened.
 final class Upscaler {
     static let shared = Upscaler()
 
-    private let model: MLModel?
-    private let tile = 160
+    private var model: MLModel?
+    private var inputName = "input", outputName = "output"
+    private var tile = 160
     private let pad = 16
     private let scale = 4
+    private let lock = NSLock()
+    private(set) var status: String = "Not loaded yet"
+    private var failedOnce = false
 
-    var isAvailable: Bool { model != nil }
+    var isAvailable: Bool { lock.lock(); defer { lock.unlock() }; loadIfNeeded(); return model != nil && !failedOnce }
 
-    private init() {
-        var loaded: MLModel?
-        if let url = Bundle.main.url(forResource: "RealESRGAN", withExtension: "mlmodelc") {
-            let cfg = MLModelConfiguration()
-            cfg.computeUnits = .all
-            loaded = try? MLModel(contentsOf: url, configuration: cfg)
+    private init() {}
+
+    // MARK: Loading
+
+    private func load(_ units: MLComputeUnits) -> MLModel? {
+        guard let url = Bundle.main.url(forResource: "RealESRGAN", withExtension: "mlmodelc") else {
+            status = "AI model is not inside this build (using standard upscaling)"
+            return nil
         }
-        model = loaded
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = units
+        do {
+            let m = try MLModel(contentsOf: url, configuration: cfg)
+            let desc = m.modelDescription
+            guard let inp = desc.inputDescriptionsByName.first(where: { $0.value.type == .image }),
+                  let out = desc.outputDescriptionsByName.first(where: { $0.value.type == .image }) else {
+                status = "AI model has no image input/output"
+                return nil
+            }
+            inputName = inp.key; outputName = out.key
+            if let c = inp.value.imageConstraint, c.pixelsWide == c.pixelsHigh, c.pixelsWide >= 64 { tile = c.pixelsWide }
+            return m
+        } catch {
+            status = "AI model could not load: \(error.localizedDescription)"
+            return nil
+        }
     }
+
+    private func loadIfNeeded() {
+        if model == nil, !failedOnce { model = load(.all) }
+    }
+
+    /// Runs one real prediction so the Style screen can report whether the AI path works on this phone.
+    func selfTest() -> String {
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        guard model != nil else { return status }
+        guard let ctx = ImageTools.makeContext(width: 48, height: 48) else { return "AI self-test could not start" }
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 48, height: 48))
+        ctx.setFillColor(CGColor(red: 0.9, green: 0.9, blue: 0.8, alpha: 1)); ctx.fill(CGRect(x: 12, y: 12, width: 24, height: 24))
+        guard let img = ctx.makeImage() else { return "AI self-test could not start" }
+        lock.unlock()
+        let ok = upscale(img) != nil
+        lock.lock()
+        return ok ? "AI upscaler works on this iPhone ✓ (Real-ESRGAN, tested just now)" : status
+    }
+
+    // MARK: Upscaling
 
     /// 4x upscale. Returns nil if the model is missing or anything goes wrong (the caller falls back to Lanczos).
     func upscale(_ image: CGImage, cancelled: () -> Bool = { false }) -> CGImage? {
+        guard image.width >= 4, image.height >= 4, image.width * scale * image.height * scale <= 36_000_000 else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        loadIfNeeded()
+        guard model != nil else { return nil }
+        if let r = run(image, cancelled: cancelled) { return r }
+        if cancelled() { return nil }
+        // Retry once on the CPU only (some devices cannot run the model on the Neural Engine / GPU).
+        if !failedOnce, let cpu = load(.cpuOnly) {
+            model = cpu
+            if let r = run(image, cancelled: cancelled) { status = "AI upscaler on (CPU mode)"; return r }
+        }
+        failedOnce = true
+        model = nil
+        return nil
+    }
+
+    private func run(_ image: CGImage, cancelled: () -> Bool) -> CGImage? {
         guard let model = model else { return nil }
         let w = image.width, h = image.height
-        guard w >= 4, h >= 4, w * scale * h * scale <= 16_000_000 else { return nil }
+        guard w >= 4, h >= 4, w * scale * h * scale <= 36_000_000 else { status = "Picture too large for AI step; used standard upscaling"; return nil }
 
-        // RGBA copy of the source.
         guard let sctx = ImageTools.makeContext(width: w, height: h) else { return nil }
         sctx.interpolationQuality = .none
         sctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -41,12 +101,16 @@ final class Upscaler {
         let sbpr = sctx.bytesPerRow
 
         let ow = w * scale, oh = h * scale
-        var out = [UInt8](repeating: 255, count: ow * oh * 4)
+        let outBytes = ow * oh * 4
+        let out = UnsafeMutablePointer<UInt8>.allocate(capacity: outBytes)
+        out.initialize(repeating: 255, count: outBytes)
+        var handedOver = false
+        defer { if !handedOver { out.deallocate() } }
 
         var inputBuffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true]
         guard CVPixelBufferCreate(kCFAllocatorDefault, tile, tile, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &inputBuffer) == kCVReturnSuccess,
-              let pb = inputBuffer else { return nil }
+              let pb = inputBuffer else { status = "AI step could not allocate memory"; return nil }
 
         let core = tile - 2 * pad
         var y0 = 0
@@ -73,23 +137,30 @@ final class Upscaler {
                 }
                 CVPixelBufferUnlockBaseAddress(pb, [])
 
-                guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(pixelBuffer: pb)]),
-                      let result = try? model.prediction(from: provider),
-                      let outBuffer = result.featureValue(for: "output")?.imageBufferValue else { return nil }
+                let outBuffer: CVPixelBuffer
+                do {
+                    let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: pb)])
+                    let result = try model.prediction(from: provider)
+                    guard let ob = result.featureValue(for: outputName)?.imageBufferValue else { status = "AI model returned no image"; return nil }
+                    outBuffer = ob
+                } catch {
+                    status = "AI prediction failed: \(error.localizedDescription)"
+                    return nil
+                }
 
                 CVPixelBufferLockBaseAddress(outBuffer, .readOnly)
                 defer { CVPixelBufferUnlockBaseAddress(outBuffer, .readOnly) }
                 guard let obase = CVPixelBufferGetBaseAddress(outBuffer) else { return nil }
                 let obpr = CVPixelBufferGetBytesPerRow(outBuffer)
                 let owid = CVPixelBufferGetWidth(outBuffer), ohei = CVPixelBufferGetHeight(outBuffer)
-                guard owid >= tile * scale, ohei >= tile * scale else { return nil }
+                guard owid >= tile * scale, ohei >= tile * scale else { status = "AI model output has the wrong size (\(owid)×\(ohei))"; return nil }
                 let format = CVPixelBufferGetPixelFormatType(outBuffer)
                 let ro: Int, go: Int, bo: Int
                 switch format {
                 case kCVPixelFormatType_32BGRA: ro = 2; go = 1; bo = 0
                 case kCVPixelFormatType_32ARGB: ro = 1; go = 2; bo = 3
                 case kCVPixelFormatType_32RGBA: ro = 0; go = 1; bo = 2
-                default: return nil
+                default: status = "AI model output format \(format) is not supported"; return nil
                 }
                 let o = obase.assumingMemoryBound(to: UInt8.self)
                 for oy in 0..<(ch * scale) {
@@ -106,8 +177,12 @@ final class Upscaler {
             y0 += core
         }
 
-        let data = Data(out)
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        // Hand the buffer to the image without copying it (a copy would double the memory use on the phone).
+        guard let provider = CGDataProvider(dataInfo: nil, data: out, size: outBytes, releaseData: { _, data, _ in
+            UnsafeMutableRawPointer(mutating: data).deallocate()
+        }) else { return nil }
+        handedOver = true
+        status = "AI upscaler on (Real-ESRGAN, runs on your iPhone)"
         return CGImage(width: ow, height: oh, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: ow * 4,
                        space: ImageTools.sRGB, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
