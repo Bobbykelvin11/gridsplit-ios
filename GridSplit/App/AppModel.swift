@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import Photos
 import PhotosUI
 import UniformTypeIdentifiers
@@ -46,6 +47,23 @@ final class AppModel: ObservableObject {
     @Published var alert: AlertMessage?
     @Published var shareURL: URL?
 
+    // AI Expand state, per tile variation (see expandKey)
+    enum ExpandState: Equatable {
+        case running(String)
+        case failed(String)
+        case done(provider: String, seconds: Double)
+    }
+    struct ExpandedPicture {
+        var data: Data
+        var placedFraction: Rect
+        var provider: String
+    }
+    @Published var expandStates: [String: ExpandState] = [:]
+    @Published var expandStatusText = ""
+    private var expandCache: [String: ExpandedPicture] = [:]
+    private var expandRequested: Set<String> = []
+    private var lastExpandError = ""
+
     private var pumping = false
     private var refreshTask: Task<Void, Never>?
 
@@ -57,7 +75,133 @@ final class AppModel: ObservableObject {
         let ov = collage.overrides[tile.index] ?? TileOverride()
         let r = ImageTools.integerRect(tile.rect)
         let g = collage.gutterColor.map { "\(Int($0.r)),\(Int($0.g)),\(Int($0.b))" } ?? "-"
-        return "\(r.x),\(r.y),\(r.width),\(r.height)|\(ov.focusX ?? -1),\(ov.focusY ?? -1),\(ov.zoom)|\(g)|\(style)"
+        var k = "\(r.x),\(r.y),\(r.width),\(r.height)|\(ov.focusX ?? -1),\(ov.focusY ?? -1),\(ov.zoom)|\(g)|\(style)"
+        if needsAI(collage, tile) { k += "|ex:" + expandToken(collage, tile) }
+        return k
+    }
+
+    // MARK: AI Expand
+
+    /// True when this tile is framed with AI Expand and is not already (within 5% of) 9:16.
+    func needsAI(_ collage: Collage, _ tile: TileInfo) -> Bool {
+        guard style.qualityMode == .cleanHD, style.mode == .aiExpand else { return false }
+        let r = ImageTools.integerRect(tile.rect)
+        return ExpandMath.needsExpand(width: r.width, height: r.height)
+    }
+
+    func expandKey(_ collage: Collage, _ tile: TileInfo) -> String {
+        let r = ImageTools.integerRect(tile.rect)
+        let g = collage.gutterColor.map { "\(Int($0.r)),\(Int($0.g)),\(Int($0.b))" } ?? "-"
+        return "\(collage.id)|\(r.x),\(r.y),\(r.width),\(r.height)|\(g)|v\(collage.variations[tile.index] ?? 0)"
+    }
+
+    private func wantsExpand(_ ek: String) -> Bool { style.autoExpand || expandRequested.contains(ek) }
+
+    private func expandToken(_ collage: Collage, _ tile: TileInfo) -> String {
+        let ek = expandKey(collage, tile)
+        if let c = expandCache[ek] { return "ok:" + c.provider }
+        if case .failed? = expandStates[ek] { return "fail" }
+        return wantsExpand(ek) ? "want" : "pend"
+    }
+
+    func expandState(_ collage: Collage, index: Int) -> ExpandState? {
+        guard let t = collage.tiles.first(where: { $0.index == index }) else { return nil }
+        return expandStates[expandKey(collage, t)]
+    }
+
+    func isExpanded(_ collage: Collage, index: Int) -> Bool {
+        guard let t = collage.tiles.first(where: { $0.index == index }) else { return false }
+        return expandCache[expandKey(collage, t)] != nil
+    }
+
+    /// The generated picture for the tile's current variation (for the live preview).
+    func expansion(_ collage: Collage, index: Int) -> Renderer.Expansion? {
+        guard let t = collage.tiles.first(where: { $0.index == index }), let c = expandCache[expandKey(collage, t)] else { return nil }
+        return Renderer.Expansion(image: AppModel.decodeImage(c.data), placedFraction: c.placedFraction)
+    }
+
+    nonisolated static func decodeImage(_ data: Data) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+    }
+
+    /// Expand (or retry) one tile now.
+    func expandTile(_ collage: Collage, index: Int) {
+        guard let t = collage.tiles.first(where: { $0.index == index }) else { return }
+        let ek = expandKey(collage, t)
+        if case .failed? = expandStates[ek] { expandStates[ek] = nil }
+        expandRequested.insert(ek)
+        refresh()
+    }
+
+    /// Another AI variation of the sides (the original tile stays exactly the same).
+    func regenerate(_ collage: Collage, index: Int) {
+        guard let t = collage.tiles.first(where: { $0.index == index }) else { return }
+        let old = expandKey(collage, t)
+        expandCache[old] = nil
+        expandStates[old] = nil
+        collage.variations[index] = (collage.variations[index] ?? 0) + 1
+        expandRequested.insert(expandKey(collage, t))
+        objectWillChange.send()
+        refresh()
+    }
+
+    /// Tiles that still need the AI (not expanded yet, or failed).
+    func tilesAwaitingExpand() -> [(Collage, TileInfo)] {
+        var out: [(Collage, TileInfo)] = []
+        for c in collages where !c.detecting {
+            for t in includedTiles(c) where needsAI(c, t) && expandCache[expandKey(c, t)] == nil { out.append((c, t)) }
+        }
+        return out
+    }
+
+    private func runExpand(collage: Collage, tile: TileInfo, ek: String) async {
+        let image = collage.image, gutter = collage.gutterColor
+        guard let cut = await Task.detached(priority: .userInitiated, operation: { ImageTools.cutTile(image: image, gutter: gutter, tile: tile) }).value else {
+            expandStates[ek] = .failed("the tile is too small to cut out")
+            return
+        }
+        expandStates[ek] = .running("Expanding to 9:16…")
+        expandStatusText = "Expanding picture \(tile.index + 1) to 9:16…"
+        objectWillChange.send()
+        do {
+            let r = try await AIExpander.shared.expand(tile: cut) { [weak self] text in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    if case .running? = self.expandStates[ek] { self.expandStates[ek] = .running(text) }
+                    self.expandStatusText = "Picture \(tile.index + 1): \(text)"
+                }
+            }
+            expandCache[ek] = ExpandedPicture(data: r.imageData, placedFraction: r.placedFraction, provider: r.provider.name)
+            expandStates[ek] = .done(provider: r.provider.name, seconds: r.seconds)
+        } catch {
+            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            expandStates[ek] = .failed(msg)
+            if msg != lastExpandError || banner == nil {
+                lastExpandError = msg
+                showError("AI Expand: picture \(tile.index + 1) of \(collage.name) — \(msg)")
+            }
+        }
+        expandRequested.remove(ek)
+        expandStatusText = ""
+        objectWillChange.send()
+    }
+
+    /// "Expand & Save All": runs AI Expand on every tile that still needs it, then saves everything to Photos.
+    func expandAndSaveAll() {
+        let todo = tilesAwaitingExpand()
+        guard !todo.isEmpty else { export(to: .photos); return }
+        for (c, t) in todo {
+            let ek = expandKey(c, t)
+            if case .failed? = expandStates[ek] { expandStates[ek] = nil }
+            expandRequested.insert(ek)
+        }
+        refresh()
+        Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            while working || pumping { try? await Task.sleep(nanoseconds: 300_000_000) }
+            export(to: .photos)
+        }
     }
 
     func includedTiles(_ c: Collage) -> [TileInfo] { c.tiles.filter { !c.excluded.contains($0.index) } }
@@ -231,6 +375,7 @@ final class AppModel: ObservableObject {
         banner = nil
         gridChoice = .auto
         workTotal = 0; workDone = 0; working = false
+        expandCache = [:]; expandStates = [:]; expandRequested = []; expandStatusText = ""
     }
 
     func toggle(_ collage: Collage, _ index: Int) {
@@ -291,6 +436,30 @@ final class AppModel: ObservableObject {
         workTotal = total
         while let job = nextJob() {
             workDone = max(0, workTotal - pendingCount())
+            // AI Expand first (network); the key then changes and the picture is made on the next turn of the loop.
+            if needsAI(job.collage, job.tile) {
+                let ek = expandKey(job.collage, job.tile)
+                var failed = false
+                if case .failed? = expandStates[ek] { failed = true }
+                if expandCache[ek] == nil, !failed, wantsExpand(ek) {
+                    await runExpand(collage: job.collage, tile: job.tile, ek: ek)
+                    continue
+                }
+            }
+            var expansion: Renderer.Expansion?
+            var fill: FillKind = .none
+            if needsAI(job.collage, job.tile) {
+                let ek = expandKey(job.collage, job.tile)
+                if let c = expandCache[ek] {
+                    expansion = Renderer.Expansion(image: AppModel.decodeImage(c.data), placedFraction: c.placedFraction)
+                    fill = .ai(provider: c.provider)
+                } else if case .failed(let m)? = expandStates[ek] {
+                    expansion = Renderer.Expansion(image: nil, placedFraction: Rect(x: 0, y: 0, width: 1, height: 1))
+                    fill = .offline(reason: m)
+                } else {
+                    fill = .pending
+                }
+            }
             let style = self.style
             let image = job.collage.image
             let gutter = job.collage.gutterColor
@@ -298,7 +467,8 @@ final class AppModel: ObservableObject {
             let tile = job.tile
             let seed = (collages.firstIndex { $0.id == job.collage.id } ?? 0) * 1000 + tile.index
             let outcome: Result<TileOutput, Error> = await Task.detached(priority: .userInitiated) {
-                AppModel.produce(image: image, gutter: gutter, tile: tile, style: style, override: ov, seed: seed, key: job.key)
+                AppModel.produce(image: image, gutter: gutter, tile: tile, style: style, override: ov, seed: seed, key: job.key,
+                                 expansion: expansion, fill: fill)
             }.value
             // The grid, crop or style may have changed while this picture was being made; then it is simply made again.
             guard collages.contains(where: { $0.id == job.collage.id }) else { continue }
@@ -323,7 +493,7 @@ final class AppModel: ObservableObject {
     }
 
     nonisolated static func produce(image: CGImage, gutter: RGB?, tile: TileInfo, style: StyleSettings, override ov: TileOverride,
-                                    seed: Int, key: String) -> Result<TileOutput, Error> {
+                                    seed: Int, key: String, expansion: Renderer.Expansion? = nil, fill: FillKind = .none) -> Result<TileOutput, Error> {
         autoreleasepool { () -> Result<TileOutput, Error> in
             guard let cut = ImageTools.cutTile(image: image, gutter: gutter, tile: tile) else {
                 return .failure(ImportError.unreadable("the tile is too small to cut out"))
@@ -335,21 +505,44 @@ final class AppModel: ObservableObject {
                                            usedAI: false, width: cut.width, height: cut.height))
             }
             var subject: SubjectInfo?
-            let resolved = style.mode == .auto ? Renderer.autoMode(width: cut.width, height: cut.height) : style.mode
+            let resolved = Renderer.resolvedMode(style, width: cut.width, height: cut.height)
             if (resolved == .smartCrop || CropMath.nearlyFillsFrame(srcWidth: cut.width, srcHeight: cut.height)),
                ov.focusX == nil || ov.focusY == nil {
                 subject = SubjectFinder.find(in: cut)
             }
-            guard let r = Renderer.render(tile: cut, style: style, override: ov, subject: subject, outWidth: style.outputWidth, grainSeed: seed),
+            guard let r = Renderer.render(tile: cut, style: style, override: ov, subject: subject, outWidth: style.outputWidth, grainSeed: seed,
+                                          expansion: expansion),
                   let enc = ImageTools.encode(r.image, format: style.format, quality: style.quality) else {
                 return .failure(ImportError.unreadable("rendering failed"))
             }
             return .success(TileOutput(key: key, thumb: ImageTools.thumbnail(r.image, width: 360), data: enc.data, format: enc.format,
-                                       usedAI: r.usedAI, width: r.image.width, height: r.image.height))
+                                       usedAI: r.usedAI, width: r.image.width, height: r.image.height,
+                                       fill: resolved == .aiExpand ? fill : .none))
         }
     }
 
     // MARK: Export
+
+    /// Tells the user plainly when some pictures were not AI-expanded (never a silent fallback).
+    private func fillNote(_ items: [(name: String, output: TileOutput)]) -> String {
+        var offline = 0, pending = 0
+        var reason = ""
+        for i in items {
+            switch i.output.fill {
+            case .offline(let r): offline += 1; if reason.isEmpty { reason = r }
+            case .pending: pending += 1
+            default: break
+            }
+        }
+        var note = ""
+        if offline > 0 {
+            note += "\n\n\(offline) of them could not be AI-expanded and have a soft edge fill instead. Reason: \(reason) Open those pictures and tap Retry to try the AI again."
+        }
+        if pending > 0 {
+            note += "\n\n\(pending) of them were not AI-expanded yet (soft edge fill). Use \"Expand & Save All\" to expand them first."
+        }
+        return note
+    }
 
     func export(to destination: ExportDestination) {
         guard !exporting else { return }
@@ -392,7 +585,7 @@ final class AppModel: ObservableObject {
                         }
                         progress = Double(i + 1) / Double(items.count)
                     }
-                    alert = AlertMessage(title: "Saved to Photos", text: "\(saved) pictures are in the \"GridSplit\" album in Photos.")
+                    alert = AlertMessage(title: "Saved to Photos", text: "\(saved) pictures are in the \"GridSplit\" album in Photos." + fillNote(items))
                 }
             } catch {
                 showError("Saving stopped: \(error.localizedDescription)")

@@ -14,7 +14,7 @@ final class TilePreview: ObservableObject {
         return (Double(c.width), Double(c.height))
     }
 
-    func load(collage: Collage, index: Int, style: StyleSettings, override: TileOverride) {
+    func load(collage: Collage, index: Int, style: StyleSettings, override: TileOverride, expansion: Renderer.Expansion?) {
         guard let tile = collage.tiles.first(where: { $0.index == index }) else { return }
         task?.cancel()
         task = Task {
@@ -25,22 +25,23 @@ final class TilePreview: ObservableObject {
             cut = result.0
             subject = result.1
             loading = false
-            await render(style: style, override: override, delay: 0)
+            await render(style: style, override: override, expansion: expansion, delay: 0)
         }
     }
 
-    func refresh(style: StyleSettings, override: TileOverride) {
+    func refresh(style: StyleSettings, override: TileOverride, expansion: Renderer.Expansion?) {
         task?.cancel()
-        task = Task { await render(style: style, override: override, delay: 80_000_000) }
+        task = Task { await render(style: style, override: override, expansion: expansion, delay: 80_000_000) }
     }
 
-    private func render(style: StyleSettings, override: TileOverride, delay: UInt64) async {
+    private func render(style: StyleSettings, override: TileOverride, expansion: Renderer.Expansion?, delay: UInt64) async {
         guard let cut = cut else { return }
         if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
         if Task.isCancelled { return }
         let subject = self.subject
         let img: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-            guard let r = Renderer.render(tile: cut, style: style, override: override, subject: subject, outWidth: 540, grainSeed: 7) else { return nil }
+            guard let r = Renderer.render(tile: cut, style: style, override: override, subject: subject, outWidth: 540, grainSeed: 7,
+                                          expansion: expansion) else { return nil }
             return UIImage(cgImage: r.image)
         }.value
         if Task.isCancelled { return }
@@ -58,11 +59,19 @@ struct TileEditorView: View {
 
     private var override: TileOverride { collage.overrides[index] ?? TileOverride() }
 
+    private var resolved: FrameMode? {
+        guard let s = preview.tileSize else { return nil }
+        return Renderer.resolvedMode(model.style, width: Int(s.0), height: Int(s.1))
+    }
+
     private var smartCrop: Bool {
         if model.style.mode == .smartCrop { return true }
-        if model.style.mode == .auto, let s = preview.tileSize { return Renderer.autoMode(width: Int(s.0), height: Int(s.1)) == .smartCrop }
-        return false
+        return resolved == .smartCrop
     }
+
+    private var aiExpanding: Bool { model.style.qualityMode == .cleanHD && resolved == .aiExpand }
+
+    private var expansion: Renderer.Expansion? { model.expansion(collage, index: index) }
 
     var body: some View {
         NavigationStack {
@@ -82,8 +91,10 @@ struct TileEditorView: View {
                             }
                             .padding(14)
                             .disabled(collage.overrides[index] == nil)
+                        } else if aiExpanding {
+                            expandPanel
                         } else {
-                            Text("This picture is shown complete, so there is nothing to move. Choose \"Crop\" as the frame if you want to crop it yourself.")
+                            Text("This picture is shown complete. Choose \"AI Expand\" as the frame to fill the empty sides with matching background, or \"Crop\" to crop it yourself.")
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                                 .padding(14)
@@ -105,8 +116,61 @@ struct TileEditorView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
-        .onAppear { preview.load(collage: collage, index: index, style: model.style, override: override) }
-        .onChange(of: model.style) { newStyle in preview.refresh(style: newStyle, override: override) }
+        .onAppear { preview.load(collage: collage, index: index, style: model.style, override: override, expansion: expansion) }
+        .onChange(of: model.style) { newStyle in preview.refresh(style: newStyle, override: override, expansion: expansion) }
+        .onChange(of: model.expandState(collage, index: index)) { _ in preview.refresh(style: model.style, override: override, expansion: expansion) }
+    }
+
+    /// AI Expand controls: progress, result, Regenerate, or the error with Retry.
+    @ViewBuilder private var expandPanel: some View {
+        let state = model.expandState(collage, index: index)
+        VStack(alignment: .leading, spacing: 10) {
+            switch state {
+            case .running(let text)?:
+                HStack(spacing: 10) {
+                    ProgressView()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Expanding to 9:16…").font(.subheadline.weight(.semibold))
+                        Text(text).font(.caption).foregroundColor(.secondary)
+                    }
+                }
+            case .failed(let message)?:
+                Label("AI Expand didn't finish", systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.orange)
+                Text(message).font(.footnote).foregroundColor(.secondary)
+                Text("For now the sides use a soft fill made from the picture's own edges.").font(.caption).foregroundColor(.secondary)
+                Button { model.expandTile(collage, index: index) } label: {
+                    Label("Retry AI Expand", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            case .done(let provider, let seconds)?:
+                Label("Expanded to a full 9:16 picture", systemImage: "wand.and.stars")
+                    .font(.subheadline.weight(.semibold))
+                Text("New sides made by \(provider) in \(Int(seconds.rounded())) s. Your original picture is untouched in the middle.")
+                    .font(.footnote).foregroundColor(.secondary)
+                Button { model.regenerate(collage, index: index) } label: {
+                    Label("Regenerate sides", systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            case nil:
+                if model.isExpanded(collage, index: index) {
+                    Label("Expanded to a full 9:16 picture", systemImage: "wand.and.stars").font(.subheadline.weight(.semibold))
+                    Button { model.regenerate(collage, index: index) } label: {
+                        Label("Regenerate sides", systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Text("This picture is narrower or wider than 9:16. AI Expand paints matching background on the empty sides; your original stays exactly as it is.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Button { model.expandTile(collage, index: index) } label: {
+                        Label("Expand to 9:16", systemImage: "wand.and.stars").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .padding(14)
     }
 
     private var previewView: some View {
@@ -120,6 +184,14 @@ struct TileEditorView: View {
                     .scaledToFit()
             }
             if preview.loading { ProgressView() }
+            if case .running? = model.expandState(collage, index: index) {
+                VStack(spacing: 8) {
+                    ProgressView().tint(.white)
+                    Text("Expanding to 9:16…").font(.subheadline.weight(.semibold)).foregroundColor(.white)
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.55)))
+            }
         }
         .frame(width: pw, height: ph)
         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -160,11 +232,11 @@ struct TileEditorView: View {
 
     private func apply(_ ov: TileOverride) {
         collage.overrides[index] = ov
-        preview.refresh(style: model.style, override: ov)
+        preview.refresh(style: model.style, override: ov, expansion: expansion)
     }
 
     private func reset() {
         collage.overrides[index] = nil
-        preview.refresh(style: model.style, override: TileOverride())
+        preview.refresh(style: model.style, override: TileOverride(), expansion: expansion)
     }
 }

@@ -137,6 +137,10 @@ struct HomeView: View {
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 8)
+            Text("Tall or wide pictures are filled out to a full 9:16 frame with AI Expand, never cropped.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
             Spacer().frame(height: 6)
             PhotosPicker(selection: $pickerItems, maxSelectionCount: 20, matching: .images) {
                 BigButtonLabel(title: "Pick Collage from Photos", icon: "photo.on.rectangle.angled")
@@ -145,7 +149,7 @@ struct HomeView: View {
                 BigButtonLabel(title: "Pick from Files", icon: "folder", filled: false)
             }
             Spacer()
-            Text("Runs fully on your iPhone. Nothing is uploaded.")
+            Text("Splitting and enhancing run on your iPhone. AI Expand sends only the tiles that need new sides to a free AI.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
@@ -229,7 +233,7 @@ struct ResultsView: View {
                 if model.style.qualityMode == .cleanHD {
                     Menu {
                         Picker("Frame", selection: $model.style.mode) {
-                            ForEach(FrameMode.allCases) { Text($0.title).tag($0) }
+                            ForEach(FrameMode.choices) { Text($0.title).tag($0) }
                         }
                     } label: {
                         Label(model.style.mode.shortTitle, systemImage: "rectangle.portrait")
@@ -266,7 +270,7 @@ struct ResultsView: View {
     private var workStrip: some View {
         VStack(spacing: 4) {
             ProgressView(value: Double(min(model.workDone, max(model.workTotal, 1))), total: Double(max(model.workTotal, 1)))
-            Text("Making your pictures… \(model.workDone) of \(model.workTotal)")
+            Text(model.expandStatusText.isEmpty ? "Making your pictures… \(model.workDone) of \(model.workTotal)" : model.expandStatusText)
                 .font(.caption).foregroundColor(.secondary)
         }
         .padding(.horizontal, 14).padding(.vertical, 6)
@@ -277,17 +281,20 @@ struct ResultsView: View {
         let ready = model.readyItems.count
         let total = model.totalPictures
         let busy = model.working || model.importing
+        let awaiting = model.tilesAwaitingExpand().count
+        let expandFirst = awaiting > 0
         return VStack(spacing: 8) {
             Button {
-                model.export(to: .photos)
+                if expandFirst { model.expandAndSaveAll() } else { model.export(to: .photos) }
             } label: {
-                Text(busy ? "Making pictures… \(model.workDone)/\(model.workTotal)" : "Save All (\(ready)) to Photos")
+                Text(busy ? (model.expandStatusText.isEmpty ? "Making pictures… \(model.workDone)/\(model.workTotal)" : "Expanding to 9:16… \(model.workDone)/\(model.workTotal)")
+                     : (expandFirst ? "Expand & Save All (\(total)) to Photos" : "Save All (\(ready)) to Photos"))
                     .font(.system(size: 19, weight: .semibold))
                     .frame(maxWidth: .infinity, minHeight: 54)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(busy || ready == 0 || model.exporting)
+            .disabled(busy || (ready == 0 && !expandFirst) || model.exporting)
             HStack {
                 Button { model.export(to: .zip) } label: { Label("Save as Zip to Files", systemImage: "doc.zipper") }
                     .disabled(busy || ready == 0 || model.exporting)
@@ -352,13 +359,21 @@ private struct TileCell: View {
         let failure = collage.failures[tile.index]
         let failed = failure?.key == current
         let waiting = !skipped && !failed && out?.key != current
+        let ex = model.needsAI(collage, tile) ? model.expandState(collage, index: tile.index) : nil
         ZStack {
             RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(.tertiarySystemFill))
             if let o = out {
                 Image(uiImage: o.thumb).resizable().scaledToFit()
                     .opacity(skipped ? 0.3 : 1)
             }
-            if waiting { ProgressView() }
+            if case .running? = ex, !skipped {
+                VStack(spacing: 6) {
+                    ProgressView()
+                    Text("Expanding to 9:16…").font(.caption2.weight(.semibold)).multilineTextAlignment(.center)
+                }
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 8).fill(.ultraThinMaterial))
+            } else if waiting { ProgressView() }
             if failed {
                 VStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
@@ -380,6 +395,42 @@ private struct TileCell: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(skipped ? "Include picture" : "Skip picture")
+        }
+        .overlay(alignment: .bottom) {
+            if !skipped, model.needsAI(collage, tile) {
+                if case .failed? = ex {
+                    Button { model.expandTile(collage, index: tile.index) } label: {
+                        Label("AI failed · Retry", systemImage: "arrow.clockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .background(Capsule().fill(Color.orange))
+                            .foregroundColor(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 22)
+                } else if case .pending? = out?.fill, ex == nil {
+                    Button { model.expandTile(collage, index: tile.index) } label: {
+                        Label("Expand", systemImage: "wand.and.stars")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .background(Capsule().fill(Color.accentColor))
+                            .foregroundColor(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 22)
+                }
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !skipped, case .ai? = out?.fill {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 9, weight: .bold))
+                    .padding(4)
+                    .background(Circle().fill(Color.accentColor))
+                    .foregroundColor(.white)
+                    .padding(5)
+                    .accessibilityLabel("AI expanded")
+            }
         }
         .overlay(alignment: .bottomLeading) {
             if let o = out, !skipped {
