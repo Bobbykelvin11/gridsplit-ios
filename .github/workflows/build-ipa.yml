@@ -43,14 +43,24 @@ jobs:
           "$RUNNER_TEMP/icon-venv/bin/pip" install --quiet pillow
           "$RUNNER_TEMP/icon-venv/bin/python" scripts/generate_icon.py
 
+      - name: Python 3.12 for the Core ML conversion
+        id: py
+        continue-on-error: true
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Convert Real-ESRGAN to Core ML
         id: model
         continue-on-error: true
         run: |
           set -e
           mkdir -p Models
-          python3 -m venv "$RUNNER_TEMP/ml-venv"
-          "$RUNNER_TEMP/ml-venv/bin/pip" install --quiet torch coremltools numpy pillow
+          PY=python3
+          if [ "${{ steps.py.outcome }}" = "success" ]; then PY=python; fi
+          $PY --version
+          $PY -m venv "$RUNNER_TEMP/ml-venv"
+          "$RUNNER_TEMP/ml-venv/bin/pip" install --quiet "torch==2.5.1" "coremltools==8.3" "numpy<2" pillow
           curl -fL -o "$RUNNER_TEMP/realesr-general-x4v3.pth" https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth
           "$RUNNER_TEMP/ml-venv/bin/python" scripts/convert_model.py "$RUNNER_TEMP/realesr-general-x4v3.pth" Models/RealESRGAN.mlpackage
           du -sh Models/RealESRGAN.mlpackage

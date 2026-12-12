@@ -64,6 +64,28 @@ def main(pth, out):
     ml.short_description = "Real-ESRGAN realesr-general-x4v3 (BSD-3-Clause) 4x upscaler, 160px tile"
     ml.save(out)
     print("saved", out, "num_conv", n_conv)
+    verify(ml, model)
+
+
+def verify(ml, model):
+    """On macOS, run the converted model and compare it with PyTorch. A bad conversion fails the step, so the app
+    ships without it (and uses the Lanczos fallback) instead of shipping a broken upscaler."""
+    if sys.platform != "darwin":
+        return
+    import numpy as np
+    from PIL import Image
+    rng = np.random.RandomState(1)
+    base = np.clip(np.linspace(0, 255, TILE)[None, :, None] * np.ones((TILE, 1, 3)) + rng.normal(0, 8, (TILE, TILE, 3)), 0, 255).astype(np.uint8)
+    img = Image.fromarray(base)
+    out = ml.predict({"input": img})["output"]
+    got = np.asarray(out.convert("RGB"), dtype=np.float32)
+    x = torch.from_numpy(base.astype(np.float32) / 255.0).permute(2, 0, 1)[None]
+    with torch.no_grad():
+        want = model(x)[0].permute(1, 2, 0).numpy()
+    assert got.shape == want.shape, (got.shape, want.shape)
+    diff = float(np.abs(got - want).mean())
+    print("verify: mean abs difference vs PyTorch (0-255 scale):", diff)
+    assert diff < 3.0, "Core ML output does not match PyTorch"
     if sys.platform == "darwin":
         # Prove the converted model really runs and matches PyTorch before it is allowed into the app.
         import numpy as np
