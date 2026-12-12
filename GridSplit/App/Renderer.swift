@@ -49,7 +49,7 @@ enum Renderer {
                             width: Double(region.width) * s, height: Double(region.height) * s)
             draw(layers: layers.layers, in: dest, canvasHeight: outH, ctx: ctx)
 
-        case .fitBlur, .fitColor:
+        case .fitBlur, .fitColor, .auto:
             let fr = CropMath.fitRect(srcWidth: tile.width, srcHeight: tile.height, outWidth: outW, outHeight: outH)
             if mode == .fitBlur {
                 drawBlurredBackground(tile: tile, outW: outW, outH: outH, ctx: ctx)
