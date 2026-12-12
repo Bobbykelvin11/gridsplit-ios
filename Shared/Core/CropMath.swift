@@ -76,9 +76,10 @@ public enum CropMath {
         return IntRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
     }
 
-    /// Whether a crop of `cropWidth` source pixels should be upscaled by the AI model for an output `outWidth` wide.
-    /// Below 1.5x the plain resampler is clean enough; the cap also keeps the 4x intermediate image small.
+    /// Whether a crop of `cropWidth` source pixels should be enlarged by the AI model for an output `outWidth` wide.
+    /// Every enlargement (more than 4%) goes through the model, so small tiles come out genuinely crisp; a tile that is already wide
+    /// enough is only resized.
     public static func wantsUpscale(cropWidth: Double, outWidth: Int) -> Bool {
-        cropWidth > 0 && Double(outWidth) / cropWidth >= 1.5
+        cropWidth > 0 && Double(outWidth) / cropWidth > 1.04
     }
 }
