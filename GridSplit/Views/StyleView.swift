@@ -3,10 +3,21 @@ import SwiftUI
 struct StyleView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var testResult = ""
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("Quality", selection: $model.style.qualityMode) {
+                        ForEach(QualityMode.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(model.style.qualityMode.detail)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } header: { Text("Quality mode") }
+
                 Section {
                     Picker("Frame", selection: $model.style.mode) {
                         ForEach(FrameMode.allCases) { Text($0.title).tag($0) }
@@ -32,19 +43,26 @@ struct StyleView: View {
                 } header: { Text("Frame") }
 
                 Section {
-                    Toggle("Upscale and sharpen", isOn: $model.style.enhance)
+                    Toggle("AI upscale small pictures", isOn: $model.style.enhance)
                     if model.style.enhance {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack { Text("Strength"); Spacer(); Text("\(Int(model.style.enhanceStrength * 100))%").foregroundColor(.secondary) }
                             Slider(value: $model.style.enhanceStrength, in: 0...1)
                         }
-                        Toggle("Clean JPEG artifacts", isOn: $model.style.cleanArtifacts)
+                        Toggle("Soften JPEG blockiness first", isOn: $model.style.cleanArtifacts)
                     }
-                    Text(model.upscalerName)
+                    Text(testResult.isEmpty ? model.upscalerName : testResult)
                         .font(.footnote)
                         .foregroundColor(.secondary)
+                    Button {
+                        testResult = "Testing…"
+                        Task {
+                            let r = await Task.detached { Upscaler.shared.selfTest() }.value
+                            testResult = r
+                        }
+                    } label: { Label("Test the AI upscaler", systemImage: "checkmark.seal") }
                 } header: { Text("Enhance") } footer: {
-                    Text("Small pictures can only be improved so far. The sharpest results come from big collages.")
+                    Text("100% uses the AI result as it is: same colors, no grain, no extra sharpening. Small pictures can only be improved so far.")
                 }
 
                 Section {
@@ -56,7 +74,7 @@ struct StyleView: View {
                         }
                     }
                 } header: { Text("Look") } footer: {
-                    Text("Gentle sharpening and a very light film-like grain with neutral colors. No beauty filters.")
+                    Text("Off by default so every picture keeps its exact original look. Turn on only if you want a light sharpen and fine grain.")
                 }
 
                 Section {
@@ -66,7 +84,7 @@ struct StyleView: View {
                     .pickerStyle(.segmented)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack { Text("Quality"); Spacer(); Text("\(Int(model.style.quality * 100))%").foregroundColor(.secondary) }
-                        Slider(value: $model.style.quality, in: 0.6...1.0)
+                        Slider(value: $model.style.quality, in: 0.8...1.0)
                     }
                     Stepper(value: $model.style.defaultTrim, in: 0...24, step: 1) {
                         HStack { Text("Default edge trim"); Spacer(); Text("\(Int(model.style.defaultTrim)) px").foregroundColor(.secondary) }

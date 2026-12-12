@@ -58,7 +58,11 @@ struct TileEditorView: View {
 
     private var override: TileOverride { collage.overrides[index] ?? TileOverride() }
 
-    private var smartCrop: Bool { model.style.mode == .smartCrop }
+    private var smartCrop: Bool {
+        if model.style.mode == .smartCrop { return true }
+        if model.style.mode == .auto, let s = preview.tileSize { return Renderer.autoMode(width: Int(s.0), height: Int(s.1)) == .smartCrop }
+        return false
+    }
 
     var body: some View {
         NavigationStack {
@@ -79,7 +83,7 @@ struct TileEditorView: View {
                             .padding(14)
                             .disabled(collage.overrides[index] == nil)
                         } else {
-                            Text("Crop position applies to Smart Crop. The current style shows the whole picture, so there is nothing to move.")
+                            Text("This picture is shown complete, so there is nothing to move. Choose \"Crop\" as the frame if you want to crop it yourself.")
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                                 .padding(14)
